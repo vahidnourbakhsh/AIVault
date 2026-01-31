@@ -55,12 +55,12 @@ except ImportError:
     BaseMessage = HumanMessage = AIMessage = SystemMessage = None
     ChatPromptTemplate = PromptTemplate = None
 
+from typing import TypedDict
+
 try:
     from langgraph.graph import StateGraph, END
-    from langgraph.prebuilt import ToolExecutor
-    from typing_extensions import TypedDict
 except ImportError:
-    StateGraph = END = ToolExecutor = TypedDict = None
+    StateGraph = END = None
 
 # Set up logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
@@ -68,7 +68,7 @@ logger = logging.getLogger(__name__)
 
 
 # LangGraph State Definition
-class GraphRAGState(TypedDict if TypedDict else dict):
+class GraphRAGState(TypedDict):
     """State for the Graph RAG agent workflow."""
     question: str
     needs_graph_query: bool
@@ -248,20 +248,17 @@ class GraphRAG:
         logger.info(f"Adding knowledge: {statement}")
         
         # Use LLM to extract entities and relationships
-        extraction_prompt = f"""Extract entities and relationships from this statement and format as Cypher query.
+        extraction_prompt = f"""Extract entities and relationships from this statement and return ONLY a valid Cypher CREATE query.
 
 Statement: {statement}
 
-Generate a Cypher CREATE query that:
-1. Creates nodes for each entity with appropriate labels
-2. Creates relationships between entities
-3. Uses descriptive relationship types
-
 Example:
 Statement: "Nvidia partners with TSMC"
-Cypher: CREATE (n:Company {{name: 'Nvidia'}})-[r:PARTNERS_WITH]->(t:Company {{name: 'TSMC'}})
+Output: CREATE (n:Company {{name: 'Nvidia'}})-[r:PARTNERS_WITH]->(t:Company {{name: 'TSMC'}})
 
-Now generate the Cypher query for the given statement:"""
+Important: Return ONLY the Cypher query, no explanations or numbered lists.
+
+Cypher query:"""
         
         cypher_query = self.llm.invoke(extraction_prompt)
         
@@ -359,16 +356,20 @@ Answer (YES or NO):"""
         # Get graph schema for context
         schema_info = self._get_graph_schema()
         
-        prompt = f"""You are a Cypher query expert. Generate a Cypher query to answer the question.
+        prompt = f"""Generate a Cypher query to answer the question. Return ONLY the query.
 
 Graph Schema:
 {schema_info}
 
 Question: {question}
 
-Generate a Cypher MATCH query to find the answer. Return ONLY the Cypher query, nothing else.
+Example:
+Question: "Who does Nvidia partner with?"
+Output: MATCH (n:Company {{name: 'Nvidia'}})-[r:PARTNERS_WITH]->(p) RETURN p.name
 
-Cypher Query:"""
+Important: Return ONLY the Cypher MATCH query, no explanations.
+
+Cypher query:"""
         
         cypher_query = self.llm.invoke(prompt)
         cypher_query = self._extract_cypher(cypher_query)
@@ -434,17 +435,29 @@ Answer:"""
         text = re.sub(r'```cypher\n?', '', text)
         text = re.sub(r'```\n?', '', text)
         
-        # Extract lines that look like Cypher
+        # Try to find a line that starts with Cypher keywords
         lines = text.strip().split('\n')
         cypher_lines = []
         
         for line in lines:
             line = line.strip()
-            # Look for Cypher keywords
-            if any(keyword in line.upper() for keyword in ['CREATE', 'MATCH', 'RETURN', 'WHERE', 'MERGE']):
+            # Only include lines that START with Cypher keywords (case insensitive)
+            # Stop if we hit numbered lists or explanatory text
+            if line and line[0].isdigit():
+                break
+            if line.upper().startswith(('CREATE', 'MATCH', 'RETURN', 'WHERE', 'MERGE', 'WITH', 'OPTIONAL')):
                 cypher_lines.append(line)
+            elif cypher_lines:  # If we've started collecting Cypher, stop at non-Cypher lines
+                break
         
-        return ' '.join(cypher_lines) if cypher_lines else text.strip()
+        result = ' '.join(cypher_lines) if cypher_lines else text.strip().split('\n')[0]
+        
+        # Remove any trailing explanation text after the query
+        # Look for common patterns that indicate explanation text
+        for pattern in [r'\s+1\.', r'\s+Note:', r'\s+Explanation:', r'\s+This query']:
+            result = re.split(pattern, result, maxsplit=1)[0]
+        
+        return result.strip()
     
     def _get_graph_schema(self) -> str:
         """Get a summary of the graph schema."""
@@ -581,7 +594,6 @@ if __name__ == "__main__":
     print("="*60)
     
     # Uncomment to run example:
-    """
     try:
         # Create Graph RAG instance
         rag = create_graph_rag("tech_demo")
@@ -616,4 +628,3 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"\n❌ Error: {e}")
         print("Make sure FalkorDB and Ollama are running!")
-    """
